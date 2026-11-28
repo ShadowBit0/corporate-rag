@@ -36,6 +36,7 @@ def test_api_provider_posts_openai_request_asynchronously(response_format):
                                         "evidence": [],
                                         "field": None,
                                         "material_gap": False,
+                                        "answer": [],
                                     }
                                 )
                             },

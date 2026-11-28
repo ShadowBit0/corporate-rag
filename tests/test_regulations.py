@@ -85,8 +85,7 @@ def test_cited_passages_are_in_docx(case, parsed):
         )
 
 
-@pytest.fixture(scope="module")
-def indexed(sources, tmp_path_factory):
+def index_corpus(sources, tmp_path_factory, *, tag_departments):
     settings = Settings(
         _env_file=None,
         data_dir=tmp_path_factory.mktemp("regulations"),
@@ -104,10 +103,17 @@ def indexed(sources, tmp_path_factory):
     indexer = Indexer(engine, settings, embedder)
     for key, path in sources.items():
         title, department = CORPUS[key]
-        indexer.stage(path.name, path.read_bytes(), title, department, "", "", None)
+        indexer.stage(
+            path.name, path.read_bytes(), title, department if tag_departments else "", "", "", None
+        )
         assert indexer.run_one()
     yield settings, engine, embedder
     engine.dispose()
+
+
+@pytest.fixture(scope="module")
+def indexed(sources, tmp_path_factory):
+    yield from index_corpus(sources, tmp_path_factory, tag_departments=True)
 
 
 @needs_models
@@ -130,19 +136,30 @@ def test_hybrid_retrieval_finds_reference(case, indexed):
         )
 
 
-@pytest.fixture(scope="module")
-def employee_api(indexed):
-    settings, engine, embedder = indexed
+def corpus_client(corpus):
+    settings, engine, embedder = corpus
     llama = Llama(settings)
     token = token_hex(32)
     with TestClient(create_app(settings, engine=engine, embedder=embedder, llama=llama)) as client:
         yield client, token
 
 
+@pytest.fixture(scope="module")
+def employee_api(indexed):
+    yield from corpus_client(indexed)
+
+
+@pytest.fixture(scope="module")
+def untagged_api(sources, tmp_path_factory):
+    for corpus in index_corpus(sources, tmp_path_factory, tag_departments=False):
+        yield from corpus_client(corpus)
+
+
 @needs_models
 @pytest.mark.parametrize("case", CASES, ids=[case["id"] for case in CASES])
-def test_agent_behavior(case, employee_api):
-    client, token = employee_api
+def test_agent_behavior(case, request):
+    fixture = "untagged_api" if case.get("infer_department") else "employee_api"
+    client, token = request.getfixturevalue(fixture)
     thread = session(client, token)
     if case.get("clarification"):
         first = ask(client, token, thread, case["question"])
@@ -150,7 +167,8 @@ def test_agent_behavior(case, employee_api):
         assert first["clarification"]["field"] == "department"
         response = ask(client, token, thread, case["clarification"], mode="clarification")
     else:
-        response = ask(client, token, thread, case["question"], departments=case["departments"])
+        context = {} if case.get("infer_department") else {"departments": case["departments"]}
+        response = ask(client, token, thread, case["question"], **context)
     sources = response["sources"]
     observed = [
         (source["title"], source.get("clause"), source.get("text", "")) for source in sources
@@ -173,3 +191,8 @@ def test_agent_behavior(case, employee_api):
         )
     if case["action"] == "MULTI_CONTEXT":
         assert {source["department"] for source in sources} == set(case["departments"])
+    if summary := case.get("summary"):
+        assert response["summarized"], [(title, clause) for title, clause, _ in observed]
+        text = normalized(response["text"])
+        assert all(any(normalized(term) in text for term in group) for group in summary)
+        assert [source["clause"] for source in sources] == case["source_order"]

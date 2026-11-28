@@ -1,21 +1,23 @@
 name: corporate-rag
 
 x-python: &python
-  build: .
+  build: &app-build
+    context: .
+    args:
+      RAG_OCR_ENABLED: "${RAG_OCR_ENABLED:-false}"
   image: corporate-rag:local
   env_file:
     - path: .env
       required: false
   environment:
     RAG_DATA_DIR: /data
-    RAG_MODEL_DIR: /models
+    RAG_MODEL_DIR: /opt/rag-models
+    RAG_OCR_ENABLED: "${RAG_OCR_ENABLED:-false}"
     RAG_LLM_URL: "${RAG_LLM_URL:-http://llm:8080}"
     RAG_LLM_PROVIDER: "${RAG_LLM_PROVIDER:-disabled}"
-    LITEPARSE_MODEL_DIR: /models/liteparse-linux
     OMP_NUM_THREADS: "2"
   volumes:
     - rag-data:/data
-    - ./models:/models:ro
   restart: unless-stopped
 
 services:
@@ -39,6 +41,9 @@ services:
   llm:
     profiles: ["local-llm"]
     image: ghcr.io/ggml-org/llama.cpp:server-v1.1.0@sha256:ce3817b50dae557848c3a5b7df6264f25b08792c9fc39d35b4e67e1d19b15b20
+    depends_on:
+      prepare-qwen:
+        condition: service_completed_successfully
     environment:
       LLAMA_API_KEY: "${RAG_LLM_API_KEY:-}"
       LLAMA_ARG_N_GPU_LAYERS: "0"
@@ -73,6 +78,17 @@ services:
     networks:
       - inference
     restart: unless-stopped
+
+  prepare-qwen:
+    profiles: ["local-llm"]
+    build: *app-build
+    image: corporate-rag:local
+    user: "0:0"
+    environment:
+      RAG_MODEL_DIR: /models
+    command: ["python", "-m", "app.prepare_models", "qwen"]
+    volumes:
+      - ./models:/models
 
   worker:
     <<: *python

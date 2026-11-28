@@ -161,8 +161,12 @@ def test_windows_api_mode_prepares_no_local_llm(tmp_path, monkeypatch):
 def test_compose_retries_ready_cuda_image_without_mtp(monkeypatch):
     settings = Settings(_env_file=None, llm_provider="local", llm_mtp=True)
     calls = []
+
+    def unexpected_host_download(_models):
+        pytest.fail("Compose must prepare models inside Docker")
+
     monkeypatch.setattr("app.launcher.get_settings", lambda: settings)
-    monkeypatch.setattr("app.launcher.prepare", lambda _models: None)
+    monkeypatch.setattr("app.launcher.prepare", unexpected_host_download)
     monkeypatch.setattr("app.launcher.has_nvidia", lambda: True)
 
     def run(args, *, check, env):

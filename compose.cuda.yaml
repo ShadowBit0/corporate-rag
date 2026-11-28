@@ -1,4 +1,12 @@
 services:
+  prepare-qwen:
+    environment:
+      RAG_LLM_MTP: "${RAG_LLM_MTP:-true}"
+    command:
+      - python
+      - -c
+      - "from app.config import get_settings; from app.prepare_models import prepare; prepare(['qwen', 'mtp'] if get_settings().llm_mtp else ['qwen'])"
+
   llm:
     image: ghcr.io/ggml-org/llama.cpp:server-cuda12-b12808@sha256:c94503b4e7839fcacebc7fd04b7cef66376dc15a38e50e221e73871241a12982
     entrypoint: ["/bin/sh", "/rag/start-cuda.sh"]

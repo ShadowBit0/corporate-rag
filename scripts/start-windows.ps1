@@ -1,7 +1,12 @@
-param([switch] $Cpu, [switch] $NoBrowser, [switch] $PrepareOnly)
+param([switch] $Cpu, [switch] $NoBrowser, [switch] $PrepareOnly, [switch] $Docker)
 
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath (Split-Path -Parent $PSScriptRoot)
+if ($Docker) {
+    & (Join-Path $PSScriptRoot 'start-compose.ps1') -Cpu:$Cpu -PrepareOnly:$PrepareOnly
+    return
+}
+
 if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'The portable launcher requires x64 Windows.' }
 $ragTools = Join-Path (Get-Location).Path '.tools'
 New-Item -Path $ragTools -ItemType Directory -Force | Out-Null

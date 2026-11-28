@@ -372,13 +372,7 @@ def compose(args: argparse.Namespace) -> None:
     base.extend(["--profile", "local-llm"])
     if not args.cpu and has_nvidia():
         gpu = [*base, "-f", "compose.cuda.yaml"]
-        mtp = settings.llm_mtp
-        if settings.llm_mtp:
-            try:
-                prepare(["mtp"])
-            except (OSError, RuntimeError, httpx.HTTPError):
-                mtp = False
-        for with_mtp in (True, False) if mtp else (False,):
+        for with_mtp in (True, False) if settings.llm_mtp else (False,):
             env["RAG_LLM_MTP"] = str(with_mtp).lower()
             status = subprocess.run([*gpu, *command_args], check=False, env=env).returncode
             if status == 0 and subprocess.run([*gpu, *check], check=False, env=env).returncode == 0:

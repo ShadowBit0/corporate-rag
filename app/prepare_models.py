@@ -1,6 +1,7 @@
 import argparse
 import os
 from pathlib import Path
+from uuid import uuid4
 
 import httpx
 
@@ -17,7 +18,7 @@ def download(url: str, path: Path, expected: str) -> None:
     if path.is_file() and sha256(path) == expected:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".download")
+    temporary = path.with_name(f".{path.name}.{uuid4().hex}.download")
     print(f"Downloading {path.name}", flush=True)
     try:
         with httpx.stream("GET", url, follow_redirects=True, timeout=90) as response:

@@ -10,13 +10,44 @@ from app.config import Settings
 from app.db import messages, sessions, uid, write
 from app.embedding import EmbeddingError
 from app.expert import enqueue
-from app.indexing import revision
-from app.llm import Action, Decision, FieldName, Llama, LLMError
+from app.indexing import normalized_terms, revision
+from app.llm import (
+    CONDITIONS_QUESTION,
+    ROLE_AND_FORM_QUESTION,
+    Action,
+    AnswerPart,
+    Decision,
+    FieldName,
+    Llama,
+    LLMError,
+)
 from app.retrieval import Result, Retriever, Source, applicable, corpus_info
 
 MAX_CLARIFICATIONS = 3
 UNKNOWN = {"не знаю", "unknown", "not sure", "i don't know"}
 DEPARTMENT_ALIASES = {"department": "departments"}
+SUMMARY_ACTIONS = {Action.ANSWER, Action.MULTI_CONTEXT, Action.PARTIAL, Action.CONFLICT}
+MISSING_PAIR = re.compile(r"\b(?:без|without)\s+([^?!.,;]+?)\s+(?:и|and)\s+([^?!.,;]+)", re.I)
+MISSING_ITEM = re.compile(
+    r"\b(?:без|without)\s+([^?!.,;]+?)(?:\s+(?:в|in)\s+([^?!.,;]+))?[?!.]?\s*$", re.I
+)
+TWO_APPROVALS = re.compile(
+    r"^\s*(?:какие\s+дв[ае]\s+(?:подтверждения|согласования|условия)|"
+    r"(?:which|what)\s+two\s+(?:confirmations|approvals|conditions))\b",
+    re.I,
+)
+EXCEPTION = re.compile(r"\b(?:исключени\w*|exception)\b", re.I)
+EXTERNAL_REFERENCE = re.compile(r"https?://|\[\s*\d", re.I)
+ABSENCE_TRIGGER = re.compile(
+    r"^\s*(?:\d+(?:\.\d+)*\.?\s+)?(?:в случае отсутствия|при отсутствии|in the absence of)\b",
+    re.I,
+)
+APPROVAL_CONTINUATION = re.compile(
+    r"^\s*(?:\d+(?:\.\d+)*\.?\s+)?(?:после|after)\b.*"
+    r"\b(?:согласован\w+\s+старт\w*|решени\w+\s+о\s+согласован\w+|may\s+(?:start|begin))\b",
+    re.I | re.S,
+)
+ACRONYM = re.compile(r"\b[A-ZА-ЯЁ]{3,}\b")
 DURATION_QUESTION = re.compile(
     r"^\s*(?:через\s+сколько|сколько\s+(?:дней|часов|недель|месяцев)|"
     r"како[вй]\s+(?:(?:установленный|предельный|допустимый|максимальный|минимальный|"
@@ -92,6 +123,10 @@ NOTES = {
         "Достаточных подтверждений для ответа нет.",
         "There is insufficient supporting evidence.",
     ),
+    "UNVERIFIED_SUMMARY": (
+        "Краткий вывод подтвердить не удалось. Сверьте условия по источникам.",
+        "The conclusion could not be confirmed. Check the conditions in the sources.",
+    ),
     "OCR": (
         "Проверьте распознанный текст по оригиналу.",
         "Check the recognized text against the original.",
@@ -126,6 +161,15 @@ def known_departments(values: list[str], departments: list[str]) -> list[str]:
     return list(
         dict.fromkeys(names[value.casefold()] for value in values if value.casefold() in names)
     )
+
+
+def named_departments(question: str, departments: list[str]) -> list[str]:
+    normalized = f" {normalized_terms(question.casefold())} "
+    return [
+        department
+        for department in departments
+        if f" {normalized_terms(department.casefold())} " in normalized
+    ]
 
 
 def accept_clarification(situation: Situation, text: str, departments: list[str]) -> bool:
@@ -243,6 +287,122 @@ def validate(
     return action, reliable, False
 
 
+def summary_sources(
+    decision: Decision, supplied: list[Source], validated: list[Source], action: Action
+) -> dict[int, Source]:
+    allowed = {source.id for source in validated}
+    if any(EXTERNAL_REFERENCE.search(part.text) for part in decision.answer):
+        return {}
+    references = dict.fromkeys(index for part in decision.answer for index in part.evidence)
+    if any(
+        index < 1 or index > len(supplied) or supplied[index - 1].id not in allowed
+        for index in references
+    ):
+        return {}
+    used = {index: supplied[index - 1] for index in references}
+    if action == Action.MULTI_CONTEXT and (
+        {source.department for source in validated if source.department}
+        != {source.department for source in used.values() if source.department}
+    ):
+        return {}
+    if action == Action.CONFLICT and len(used) < 2:
+        return {}
+    return used
+
+
+def missing_terms(pair: re.Match[str]) -> dict[str, str]:
+    requirements = {}
+    for phrase in pair.groups():
+        if terms := normalized_terms(phrase.casefold()).split():
+            requirements[terms[-1]] = phrase.strip()
+    return requirements
+
+
+def focus_passages(question: str, sources: list[Source]) -> list[Source]:
+    if TWO_APPROVALS.search(question) and (pair := MISSING_PAIR.search(question)):
+        prerequisites = missing_terms(pair).keys()
+        if len(prerequisites) == 2:
+            explicit = [
+                source
+                for source in sources
+                if source.location["reliable"]
+                and EXCEPTION.search(source.text)
+                and prerequisites <= set(normalized_terms(source.text.casefold()).split())
+            ]
+            return explicit or sources
+    if ROLE_AND_FORM_QUESTION.search(question) and (item := MISSING_ITEM.search(question)):
+        prerequisite = normalized_terms(item[1].casefold()).split()
+        if prerequisite:
+            explicit = [
+                source
+                for source in sources
+                if source.location["reliable"]
+                and prerequisite[-1] in normalized_terms(source.text.casefold()).split()
+            ]
+            if item[2]:
+                scope = normalized_terms(item[2].casefold())
+                named = [
+                    source
+                    for source in explicit
+                    if scope
+                    and scope in normalized_terms(f"{source.title} {source.text}".casefold())
+                ]
+                return named or explicit or sources
+            return explicit or sources
+    return sources
+
+
+def adjacent_approval(
+    situation: Situation,
+    draft: list[AnswerPart],
+    sources: dict[int, Source],
+    supplied: list[Source],
+    requirements: dict[str, str],
+) -> tuple[list[AnswerPart], dict[int, Source]]:
+    primary = [
+        (index, sources[index])
+        for index in draft[0].evidence
+        if requirements.keys() <= set(normalized_terms(sources[index].text.casefold()).split())
+    ]
+    if len(primary) != 1:
+        return draft, sources
+    index, source = primary[0]
+    if len(situation.context.get("departments", [])) != 1 and not (
+        set(ACRONYM.findall(situation.question)) & set(ACRONYM.findall(source.title))
+    ):
+        return draft, sources
+    neighbors = {
+        candidate.position: (number, candidate)
+        for number, candidate in enumerate(supplied, 1)
+        if candidate.parent_id == source.parent_id and candidate.location["reliable"]
+    }
+    first = neighbors.get(source.position + 1)
+    last = neighbors.get(source.position + 2)
+    if not (
+        first
+        and last
+        and ABSENCE_TRIGGER.search(first[1].text)
+        and APPROVAL_CONTINUATION.search(last[1].text)
+    ):
+        return draft, sources
+    terms = set(normalized_terms(f"{first[1].text} {last[1].text}".casefold()).split())
+    if len(requirements.keys() - terms) != 1:
+        return draft, sources
+    additional = {first[0]: first[1], last[0]: last[1]}
+    other = [
+        part
+        for part in draft[1:]
+        if all(
+            sources[ref].version_id == source.version_id and ref not in additional
+            for ref in part.evidence
+        )
+    ]
+    incomplete = AnswerPart(text=last[1].text[:450], evidence=list(additional))
+    scoped = [AnswerPart(text=draft[0].text, evidence=[index]), incomplete, *other]
+    evidence = sources | additional
+    return scoped, {ref: evidence[ref] for part in scoped for ref in dict.fromkeys(part.evidence)}
+
+
 class ConversationChanged(RuntimeError):
     pass
 
@@ -251,6 +411,98 @@ class Agent:
     def __init__(self, engine: Engine, settings: Settings, retriever: Retriever, llama: Llama):
         self.engine, self.settings = engine, settings
         self.retriever, self.llama = retriever, llama
+
+    async def summarize(
+        self,
+        situation: Situation,
+        draft: list[AnswerPart],
+        sources: dict[int, Source],
+        supplied: list[Source],
+        action: Action,
+        history: list[dict[str, str]],
+    ) -> tuple[str, list[Source]]:
+        question = situation.question
+        language = "English" if english(question) else "Russian"
+        pair = MISSING_PAIR.search(question) if CONDITIONS_QUESTION.search(question) else None
+        requirements = missing_terms(pair) if pair else {}
+        if len(requirements) == 2:
+            draft, sources = adjacent_approval(situation, draft, sources, supplied, requirements)
+        parts, limitations = [], []
+        primary_sections: set[str] = set()
+        for part in draft:
+            limitation = ""
+            if ROLE_AND_FORM_QUESTION.search(question) and len(draft) == len(sources) == 1:
+                text = await self.llama.restate_approval(
+                    language, list(sources.values()), role_question=question
+                )
+                if EXTERNAL_REFERENCE.search(text):
+                    return "", []
+                part = AnswerPart(text=text, evidence=part.evidence)
+            if len(requirements) == 2:
+                references = list(dict.fromkeys(part.evidence))
+                neighbors = [
+                    index for index in references if sources[index].parent_id in primary_sections
+                ]
+                cited = [sources[index] for index in references]
+                terms = set(
+                    normalized_terms(" ".join(source.text for source in cited).casefold()).split()
+                )
+                missing = requirements.keys() - terms
+                if not missing:
+                    primary_sections.update(source.parent_id for source in cited)
+                if len(missing) == 1:
+                    term = next(iter(missing))
+                    if len(neighbors) >= 2:
+                        references = neighbors
+                        cited = [sources[index] for index in references]
+                    alternative = await self.llama.restate_approval(language, cited)
+                    if (
+                        alternative[-1] not in ".!?"
+                        or term in normalized_terms(alternative.casefold()).split()
+                        or EXTERNAL_REFERENCE.search(alternative)
+                    ):
+                        return "", []
+                    part = AnswerPart(text=alternative, evidence=references)
+                    limitation = (
+                        f" These clauses do not specify whether this route allows proceeding "
+                        f"without {requirements[term]}."
+                        if english(question)
+                        else f" В этих пунктах не уточняется, допустим ли этот порядок "
+                        f"без {requirements[term]}."
+                    )
+            parts.append(part)
+            limitations.append(limitation)
+
+        cited_sources = {
+            index: sources[index] for part in parts for index in dict.fromkeys(part.evidence)
+        }
+        reviewed = await self.llama.review_answer(
+            question, situation.context, action, parts, cited_sources, history
+        )
+        if len(reviewed) != len(parts) or any(
+            not refs or not set(refs) <= set(part.evidence)
+            for part, refs in zip(parts, reviewed, strict=True)
+        ):
+            return "", []
+        reviewed = [
+            part.evidence if limitation else refs
+            for part, refs, limitation in zip(parts, reviewed, limitations, strict=True)
+        ]
+        kept = dict.fromkeys(index for refs in reviewed for index in refs)
+        confirmed = [sources[index] for index in kept]
+        scopes = {source.department for source in sources.values() if source.department}
+        if action == Action.MULTI_CONTEXT and not scopes <= {
+            source.department for source in confirmed
+        }:
+            return "", []
+        if action == Action.CONFLICT and len(confirmed) < 2:
+            return "", []
+        numbers = {index: number for number, index in enumerate(kept, 1)}
+        paragraphs = []
+        for part, refs, limitation in zip(parts, reviewed, limitations, strict=True):
+            citations = ", ".join(str(numbers[index]) for index in dict.fromkeys(refs))
+            paragraphs.append(f"{part.text}{limitation} [{citations}]")
+        return "\n\n".join(paragraphs), confirmed
 
     async def respond(self, session_id: str, user: dict, request: MessageInput) -> dict:
         def load_session():
@@ -321,6 +573,7 @@ class Agent:
         result = None
         action, sources, should_escalate = Action.TECHNICAL_ERROR, [], False
         extra: dict = {}
+        summary = ""
         try:
             if mode == "clarification" or request.departments:
                 initial = await to_thread(self.retriever.search, situation.question, {})
@@ -336,14 +589,21 @@ class Agent:
                         raise ValueError("UNKNOWN_DEPARTMENT")
                     situation.context["departments"] = confirmed
             result = await to_thread(self.retriever.search, query, situation.context)
+            if mode != "clarification" and not request.departments:
+                named = named_departments(situation.question, result.departments)
+                if named and named != situation.context.get("departments"):
+                    situation.context["departments"] = named
+                    situation.context.pop("department_unknown", None)
+                    result = await to_thread(self.retriever.search, query, situation.context)
             if result.regulations < 1:
                 extra["error"] = "CORPUS_UNAVAILABLE"
             else:
                 remaining = MAX_CLARIFICATIONS - situation.clarification_count
+                candidates = focus_passages(situation.question, result.sources)
                 decision, supplied = await self.llama.decide(
                     situation.question,
                     situation.context,
-                    result.sources,
+                    candidates,
                     remaining,
                     history=history,
                 )
@@ -354,11 +614,16 @@ class Agent:
                     and not should_escalate
                     and not result.incomplete
                 ):
+                    checks = (
+                        sources
+                        if ROLE_AND_FORM_QUESTION.search(situation.question)
+                        else result.sources
+                    )
                     try:
-                        checked, supplied = await self.llama.decide(
+                        checked, checked_passages = await self.llama.decide(
                             situation.question,
                             situation.context,
-                            result.sources,
+                            checks,
                             remaining,
                             verify="answer",
                             history=history,
@@ -368,25 +633,34 @@ class Agent:
                     else:
                         check_action, check_sources, _approved = validate(
                             checked,
-                            supplied,
+                            checked_passages,
                             situation,
                             result,
                         )
                         if check_action == Action.ANSWER:
                             action, sources = check_action, check_sources
+                            decision, supplied = checked, checked_passages
+                verify_scope = (
+                    action == Action.OUT_OF_SCOPE
+                    and DURATION_QUESTION.search(situation.question)
+                    and any(
+                        source.kind == "regulation" and source.location["reliable"]
+                        for source in result.sources
+                    )
+                )
                 if (
-                    should_escalate or (action == Action.PARTIAL and not sources)
+                    should_escalate or verify_scope or (action == Action.PARTIAL and not sources)
                 ) and not result.incomplete:
-                    checked, supplied = await self.llama.decide(
+                    checked, checked_passages = await self.llama.decide(
                         situation.question,
                         situation.context,
                         result.sources,
                         remaining,
-                        verify=True,
+                        verify="scope" if verify_scope else True,
                         history=history,
                     )
                     check_action, check_sources, approved = validate(
-                        checked, supplied, situation, result
+                        checked, checked_passages, situation, result
                     )
                     empty_duration_check = (
                         action == Action.ESCALATE
@@ -399,12 +673,25 @@ class Agent:
                     if not empty_duration_check:
                         action, sources = check_action, check_sources
                         should_escalate = approved and (should_escalate or not sources)
-                        decision = checked
+                        decision, supplied = checked, checked_passages
                 if action == Action.CLARIFY:
                     key = decision.field or "department"
                     situation.pending = key
                     situation.clarification_count += 1
                     extra["clarification"] = clarification(key, result.departments, language)
+                if action in SUMMARY_ACTIONS and sources:
+                    used = summary_sources(decision, supplied, sources, action)
+                    if used:
+                        sources = list(used.values())
+                        try:
+                            summary, confirmed = await self.summarize(
+                                situation, decision.answer, used, supplied, action, history
+                            )
+                        except LLMError as error:
+                            extra["verification_error"] = error.args[0]
+                        else:
+                            if summary:
+                                sources = confirmed
         except (LLMError, EmbeddingError) as error:
             action, sources, should_escalate = Action.TECHNICAL_ERROR, [], False
             extra["error"] = error.args[0]
@@ -444,9 +731,12 @@ class Agent:
                     status = NOTES[extra["error"]][language]
                 if action == Action.PARTIAL and not sources:
                     status = NOTES["NO_EVIDENCE"][language]
+                if action in SUMMARY_ACTIONS and sources and not summary:
+                    status = NOTES["UNVERIFIED_SUMMARY"][language]
                 answer = {
                     "action": action.value,
-                    "text": status,
+                    "text": summary or status,
+                    "summarized": bool(summary),
                     "sources": [
                         source.public(include_text=action != Action.FIND_DOCUMENT)
                         for source in sources

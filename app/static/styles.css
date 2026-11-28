@@ -54,6 +54,7 @@ nav button[aria-current], .session-list button[aria-current] { background: #dce7
 .message { margin-bottom: 17px; line-height: 1.5; overflow-wrap: anywhere; }
 .user-message { white-space: pre-wrap; background: #e2eddf; padding: 12px 15px; width: fit-content; max-width: min(100%, 600px); margin-left: auto; border-radius: 13px 13px 3px; }
 .assistant-message { background: var(--surface); padding: 16px; border: 1px solid var(--line); border-radius: 3px 13px 13px; }
+.answer-text { margin: 0; white-space: pre-line; }
 .source-group { margin-top: 12px; }
 .citation { padding: 5px 0 5px 13px; border-left: 2px solid #b2c5b2; margin-bottom: 8px; }
 .citation:last-child { margin-bottom: 0; }

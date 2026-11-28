@@ -10,7 +10,7 @@ def test_auto_context_is_scoped_to_the_selected_session(stack):
     assert model.histories[-1] == []
 
     model.override = Decision(
-        action=Action.OUT_OF_SCOPE, evidence=[], field=None, material_gap=False
+        action=Action.OUT_OF_SCOPE, evidence=[], field=None, material_gap=False, answer=[]
     )
     new_question = "А что было в предыдущем ответе?"
     ask(client, browser, active, new_question, mode="auto")
@@ -33,7 +33,7 @@ def test_auto_resolves_pending_clarification_and_retains_confirmed_context(stack
     assert model.calls[-1][1]["department_unknown"]
 
     model.override = Decision(
-        action=Action.OUT_OF_SCOPE, evidence=[], field=None, material_gap=False
+        action=Action.OUT_OF_SCOPE, evidence=[], field=None, material_gap=False, answer=[]
     )
     followup = "Что будет дальше?"
     ask(client, browser, active, followup, mode="auto")

@@ -287,11 +287,15 @@ class Retriever:
 
         requested = context.get("departments", [])
         coverage = requested if requested else departments[:6]
+        ranked = fuse()
         kept = []
         if len(coverage) > 1:
             for department in coverage:
                 kept.extend(fuse(department)[:1])
-        kept = list(dict.fromkeys([*kept, *fuse()]))[: max(len(kept), self.settings.final_top)]
+        primary = ranked[:1] if len(requested) <= 1 else []
+        kept = list(dict.fromkeys([*primary, *kept, *ranked]))[
+            : max(len(kept) + len(primary), self.settings.final_top)
+        ]
         roots = [snapshot.sources[index] for index in kept]
         expanded = list(roots)
         seen = {source.id for source in roots}

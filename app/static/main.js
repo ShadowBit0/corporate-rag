@@ -134,21 +134,24 @@ function renderChat(scroll = false) {
       continue
     }
     const message = element('article', '', 'message assistant-message')
-    message.append(element('strong', item.clarification?.question || item.text))
+    message.append(item.clarification
+      ? element('strong', item.clarification.question)
+      : element('p', item.text, 'answer-text'))
     for (const notice of item.notices || []) message.append(element('p', notice, 'notice'))
     const groups = new Map()
-    for (const source of item.sources || []) {
+    for (const [index, source] of (item.sources || []).entries()) {
       const scope = source.department || ''
       if (!groups.has(scope)) groups.set(scope, [])
-      groups.get(scope).push(source)
+      groups.get(scope).push({ source, number: index + 1 })
     }
     for (const [scope, sources] of groups) {
       const group = element('section', '', 'source-group')
       if (item.action === 'MULTI_CONTEXT') group.append(element('h3', scope || 'Общие положения'))
-      for (const source of sources) {
+      for (const { source, number } of sources) {
         const citation = element('div', '', 'citation')
-        if (source.text) citation.append(element('blockquote', source.text))
-        const label = [source.title, source.clause && 'п. ' + source.clause,
+        if (source.text && !item.summarized) citation.append(element('blockquote', source.text))
+        const label = [item.summarized ? '[' + number + '] ' + source.title : source.title,
+          source.clause && 'п. ' + source.clause,
           source.page && 'стр. ' + source.page, source.kind === 'expert' && 'экспертное разъяснение']
           .filter(Boolean).join(' · ')
         citation.append(source.inactive ? element('small', label + ' · источник обновлён') :
