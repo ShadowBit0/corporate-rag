@@ -43,6 +43,8 @@ from app.llm import Llama
 from app.parsing import ParseError
 from app.retrieval import Retriever, Source, corpus_info, source_query
 
+BATCH_FILES = 20
+
 
 def fail(status: int, code: str) -> HTTPException:
     return HTTPException(status, code)
@@ -93,6 +95,8 @@ def create_app(
                 return JSONResponse({"detail": "INVALID_REQUEST_LENGTH"}, status_code=400)
             limits = {
                 "/api/documents/upload": settings.upload_limit + 64 * 1024,
+                "/api/documents/batch": max(settings.batch_upload_limit, settings.upload_limit)
+                + 64 * 1024,
                 "/api/corpus/archive": settings.archive_limit + 64 * 1024,
             }
             limit = limits.get(request.url.path, 16 * 1024)
@@ -325,17 +329,25 @@ def create_app(
         except ValueError as error:
             raise fail(422, str(error)) from error
 
-    @api.post("/api/documents/upload", status_code=202)
-    def upload(
+    def upload_document(
         file: UploadFile,
-        title: Annotated[str, Form(min_length=1, max_length=250)],
-        department: Annotated[str, Form(max_length=120)] = "",
-        version: Annotated[str, Form(max_length=100)] = "",
-        origin_url: Annotated[str, Form(max_length=1500)] = "",
-        document_id: Annotated[str | None, Form(max_length=32)] = None,
+        *,
+        title: str = "",
+        department: str = "",
+        version: str = "",
+        origin_url: str = "",
+        document_id: str | None = None,
+        created: str = "",
+        modified: str = "",
+        automatic: bool = False,
     ) -> dict:
         filename = (file.filename or "").replace("\\", "/").rsplit("/", 1)[-1]
-        if not filename or len(filename) > 180 or any(ord(char) < 32 for char in filename):
+        if (
+            not filename
+            or len(filename) > 180
+            or ":" in filename
+            or any(ord(char) < 32 for char in filename)
+        ):
             raise fail(422, "INVALID_FILENAME")
         data = file.file.read(settings.upload_limit + 1)
         if len(data) > settings.upload_limit:
@@ -346,7 +358,8 @@ def create_app(
                 link.scheme not in {"http", "https"} or not link.hostname or link.username
             ):
                 raise ValueError
-            if not title.strip():
+            title = title.strip() or (Path(filename).stem.strip() if automatic else "")
+            if not title:
                 raise ValueError
             key, job = indexer.stage(
                 filename,
@@ -356,6 +369,9 @@ def create_app(
                 version.strip(),
                 origin_url,
                 document_id,
+                created=created,
+                modified=modified,
+                deduplicate=automatic,
             )
         except LookupError as error:
             raise fail(404, "DOCUMENT_NOT_FOUND") from error
@@ -364,9 +380,64 @@ def create_app(
             raise fail(422, code) from error
         return {"id": key, "job_id": job}
 
+    @api.post("/api/documents/upload", status_code=202)
+    def upload(
+        file: UploadFile,
+        title: Annotated[str, Form(min_length=1, max_length=250)],
+        department: Annotated[str, Form(max_length=120)] = "",
+        version: Annotated[str, Form(max_length=100)] = "",
+        origin_url: Annotated[str, Form(max_length=1500)] = "",
+        document_id: Annotated[str | None, Form(max_length=32)] = None,
+        created: Annotated[str, Form(max_length=32)] = "",
+        modified: Annotated[str, Form(max_length=32)] = "",
+    ) -> dict:
+        return upload_document(
+            file,
+            title=title,
+            department=department,
+            version=version,
+            origin_url=origin_url,
+            document_id=document_id,
+            created=created,
+            modified=modified,
+        )
+
+    @api.post("/api/documents/batch", status_code=202)
+    def upload_batch(
+        files: list[UploadFile],
+        created: Annotated[list[str] | None, Form()] = None,
+        modified: Annotated[list[str] | None, Form()] = None,
+    ) -> dict:
+        if len(files) > BATCH_FILES:
+            raise fail(422, "TOO_MANY_FILES")
+        for dates in (created, modified):
+            if dates and (len(dates) != len(files) or any(len(value) > 32 for value in dates)):
+                raise fail(422, "INVALID_FILE_DATES")
+        results = []
+        for index, file in enumerate(files):
+            try:
+                result = upload_document(
+                    file,
+                    created=created[index] if created else "",
+                    modified=modified[index] if modified else "",
+                    automatic=True,
+                )
+            except HTTPException as error:
+                result = {"error": error.detail}
+            results.append({"filename": file.filename, **result})
+        return {"files": results}
+
+    @api.get("/api/documents/upload-policy")
+    def upload_policy() -> dict:
+        return {
+            "files_per_request": BATCH_FILES,
+            "file_bytes": settings.upload_limit,
+            "batch_bytes": max(settings.batch_upload_limit, settings.upload_limit),
+        }
+
     def document_list(document_id: str | None = None) -> list[dict]:
         latest = (
-            select(jobs.c.status)
+            select(jobs.c.id)
             .join(versions, versions.c.id == jobs.c.version_id)
             .where(versions.c.document_id == documents.c.id)
             .order_by(versions.c.created_at.desc(), jobs.c.created_at.desc())
@@ -374,13 +445,22 @@ def create_app(
             .correlate(documents)
             .scalar_subquery()
         )
-        query = select(
-            documents.c.id,
-            documents.c.title,
-            documents.c.department,
-            documents.c.active_version_id,
-            latest.label("status"),
-        ).where(~documents.c.deleted, documents.c.kind == "regulation")
+        query = (
+            select(
+                documents.c.id,
+                documents.c.title,
+                documents.c.department,
+                documents.c.active_version_id,
+                jobs.c.status,
+                versions.c.label.label("version"),
+            )
+            .select_from(
+                documents.outerjoin(jobs, jobs.c.id == latest).outerjoin(
+                    versions, versions.c.id == jobs.c.version_id
+                )
+            )
+            .where(~documents.c.deleted, documents.c.kind == "regulation")
+        )
         if document_id:
             query = query.where(documents.c.id == document_id)
         with engine.connect() as connection:

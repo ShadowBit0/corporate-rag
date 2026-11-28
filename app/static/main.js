@@ -38,10 +38,16 @@ const errors = {
   ARCHIVE_ORIGINAL_SIZE_LIMIT: 'Размер одного из оригиналов выходит за пределы лимита загрузки.',
   ARCHIVE_ORIGINAL_UNAVAILABLE: 'Один из оригиналов недоступен для выгрузки.',
   INVALID_DOCUMENT: 'Проверьте файл и реквизиты документа.',
+  DOCUMENT_NOT_FOUND: 'Документ уже отсутствует в базе.',
   UNSUPPORTED_FILE: 'Этот формат файла не поддерживается.',
   DATABASE_UNAVAILABLE: 'База временно недоступна.',
   REQUEST_TOO_LARGE: 'Запрос превышает допустимый размер.',
   FILE_TOO_LARGE: 'Файл превышает допустимый размер.',
+  TOO_MANY_FILES: 'Выберите до 20 файлов за раз.',
+  INVALID_FILE_DATES: 'Не удалось прочитать даты файлов.',
+  INVALID_OFFICE_FILE: 'Файл Office повреждён или недоступен для чтения.',
+  INVALID_DOCX: 'Файл DOCX повреждён или недоступен для чтения.',
+  OCR_NOT_CONFIGURED: 'Для распознавания сканов включите OCR.',
 }
 
 async function api(path, options = {}) {
@@ -50,7 +56,9 @@ async function api(path, options = {}) {
   const response = await fetch('/api' + path, { ...options, headers, credentials: 'omit' })
   if (!response.ok) {
     const payload = await response.json().catch(() => ({}))
-    throw new Error(errors[payload.detail] || 'Запрос не удалось выполнить. Попробуйте ещё раз.')
+    const error = new Error(errors[payload.detail] || 'Запрос не удалось выполнить. Попробуйте ещё раз.')
+    error.status = response.status
+    throw error
   }
   return response.status === 204 ? undefined : response.json()
 }
@@ -165,22 +173,26 @@ function renderChat(scroll = false) {
   }
   if (state.busy) transcript.append(element('p', 'Ищем и проверяем источники…', 'processing'))
   get('#composer label').textContent = state.history.pending ? 'Ответ на уточнение' : 'Ваш вопрос'
-  get('#new-question').hidden = !state.history.pending
-  get('.followup').hidden = !!state.history.pending || !history.length
   for (const control of get('#composer').elements) control.disabled = state.busy
   get('#new-chat').disabled = state.busy
   get('#widget-new').disabled = state.busy
   if (scroll) transcript.scrollTop = transcript.scrollHeight
 }
 
+const sessionKey = widget ? 'corporate-rag-widget-session' : 'corporate-rag-web-session'
+
+function selectSession(id) {
+  state.session = id
+  try { sessionStorage.setItem(sessionKey, id) } catch { /* Keep the session in this page. */ }
+}
+
 async function openSession(id) {
   const revision = ++state.revision
   const history = await api('/chat/sessions/' + id + '/messages')
   if (revision !== state.revision) return
-  state.session = id
+  selectSession(id)
   state.history = history
   get('#question').value = ''
-  get('#followup').checked = false
   await switchView('chat')
   renderSessions()
 }
@@ -191,18 +203,16 @@ async function refreshSessions() {
 
 async function startSession() {
   const session = await api('/chat/sessions', { method: 'POST' })
-  state.session = session.id
+  selectSession(session.id)
   state.history = { messages: [], pending: null }
   state.revision += 1
   await refreshSessions()
   return session.id
 }
 
-async function send(text, useNew = false) {
+async function send(text) {
   const value = text.trim()
   if (!value || state.busy) return
-  const mode = state.history.pending && !useNew ? 'clarification' :
-    get('#followup').checked ? 'followup' : 'question'
   state.busy = true
   showError()
   renderChat(true)
@@ -210,12 +220,11 @@ async function send(text, useNew = false) {
   try {
     const id = state.session || await startSession()
     const url = '/chat/sessions/' + id + '/messages'
-    await api(url, { method: 'POST', body: JSON.stringify({ text: value, mode }) })
+    await api(url, { method: 'POST', body: JSON.stringify({ text: value, mode: 'auto' }) })
     const [history, tickets] = await Promise.all([api(url), api('/tickets')])
     state.history = history
     state.tickets = tickets
     get('#question').value = ''
-    get('#followup').checked = false
     await refreshSessions()
   } finally {
     state.busy = false
@@ -227,16 +236,17 @@ async function send(text, useNew = false) {
 async function refreshDocuments() {
   const [documents, jobs] = await Promise.all([api('/documents'), api('/indexing/jobs')])
   if (state.view !== 'documents') return
-  const select = get('#upload select')
+  const select = get('#document-metadata select')
   const selected = select.value
   select.replaceChildren(new Option('Новый документ', ''), ...documents.map((doc) => new Option(doc.title, doc.id)))
   select.value = documents.some(({ id }) => id === selected) ? selected : ''
   get('#document-list').replaceChildren(...documents.map((doc) => {
     const item = element('article', '', 'list-item')
     const info = element('div')
-    info.append(element('h2', doc.title), element('p', doc.department || 'Для всех дирекций'))
+    const metadata = [doc.department || 'Для всех дирекций', doc.version && 'Версия ' + doc.version]
+    info.append(element('h2', doc.title), element('p', metadata.filter(Boolean).join(' · ')))
     const problem = jobs.find((job) => job.document_id === doc.id)?.error
-    if (problem) info.append(element('p', problem, 'notice'))
+    if (problem) info.append(element('p', errors[problem] || problem, 'notice'))
     const actions = element('div', '', 'actions')
     actions.append(element('span', labels[doc.status] || doc.status, 'status'))
     if (doc.active_version_id) actions.append(link('Оригинал ↗', '/api/documents/' + doc.id + '/original', true))
@@ -245,7 +255,16 @@ async function refreshDocuments() {
       await refreshDocuments()
     })
     index.disabled = ['queued', 'running'].includes(doc.status)
-    actions.append(index)
+    const remove = button('Удалить', async () => {
+      if (!window.confirm('Удалить «' + doc.title + '» из базы?')) return
+      remove.disabled = true
+      try {
+        await api('/documents/' + doc.id, { method: 'DELETE' })
+        await refreshDocuments()
+      } finally { remove.disabled = false }
+    }, 'danger')
+    remove.setAttribute('aria-label', 'Удалить ' + doc.title)
+    actions.append(index, remove)
     item.append(info, actions)
     return item
   }))
@@ -293,7 +312,7 @@ async function switchView(view) {
   if (view === 'faq') await refreshFaq()
 }
 
-function enableForm(selector, endpoint, statusSelector, success) {
+function enableForm(selector, endpoint, statusSelector, success, prepare) {
   get(selector).addEventListener('submit', async (event) => {
     event.preventDefault()
     const form = event.currentTarget
@@ -304,7 +323,7 @@ function enableForm(selector, endpoint, statusSelector, success) {
     showError()
     try {
       const data = new FormData(form)
-      if (!data.get('document_id')) data.delete('document_id')
+      if (prepare) prepare(data, form)
       const result = await api(endpoint, { method: 'POST', body: data })
       form.reset()
       status.textContent = success(result)
@@ -314,6 +333,118 @@ function enableForm(selector, endpoint, statusSelector, success) {
       showError(error)
     } finally { submit.disabled = false }
   })
+}
+
+function modifiedDate(file) {
+  return file.lastModified > 0 ? new Date(file.lastModified).toISOString().slice(0, 10) : ''
+}
+
+async function uploadFiles(files, status) {
+  const policy = await api('/documents/upload-policy')
+  const outcomes = []
+  let group = []
+  let bytes = 0
+  async function submitGroup() {
+    if (!group.length) return
+    const body = new FormData()
+    for (const file of group) {
+      body.append('files', file)
+      body.append('modified', modifiedDate(file))
+    }
+    const result = await api('/documents/batch', { method: 'POST', body })
+    outcomes.push(...result.files)
+    status.textContent = 'Обработано файлов: ' + outcomes.length + ' из ' + files.length + '.'
+    group = []
+    bytes = 0
+  }
+  for (const file of files) {
+    if (file.size > policy.file_bytes) {
+      outcomes.push({ filename: file.name, error: 'FILE_TOO_LARGE' })
+      continue
+    }
+    if (group.length >= policy.files_per_request || bytes + file.size > policy.batch_bytes) {
+      await submitGroup()
+    }
+    group.push(file)
+    bytes += file.size
+  }
+  await submitGroup()
+  return outcomes
+}
+
+async function uploadSelection(files) {
+  const status = get('#upload-status')
+  const failures = get('#upload-errors')
+  failures.replaceChildren()
+  failures.hidden = true
+  status.textContent = 'Загрузка…'
+  showError()
+  try {
+    const result = await uploadFiles(files, status)
+    const rejected = result.filter(({ error }) => error)
+    status.textContent = 'Принято файлов: ' + (result.length - rejected.length) +
+      (rejected.length ? '. Ошибки: ' + rejected.length + '.' : '.')
+    failures.replaceChildren(...rejected.map(({ filename, error }) =>
+      element('li', filename + ' — ' + (errors[error] || errors.INVALID_DOCUMENT))))
+    failures.hidden = !rejected.length
+    await refreshDocuments()
+  } catch (error) {
+    status.textContent = ''
+    showError(error)
+  }
+}
+
+let uploads = Promise.resolve()
+function queueUpload(files) {
+  if (files.length) uploads = uploads.then(() => uploadSelection(files))
+}
+
+const fileInput = get('#upload-files')
+const dropzone = get('#dropzone')
+dropzone.addEventListener('click', () => fileInput.click())
+fileInput.addEventListener('change', () => {
+  queueUpload([...fileInput.files])
+  fileInput.value = ''
+})
+const isFileDrag = (event) => event.dataTransfer && Array.from(event.dataTransfer.types).includes('Files')
+dropzone.addEventListener('dragover', (event) => {
+  if (!isFileDrag(event)) return
+  event.preventDefault()
+  event.dataTransfer.dropEffect = 'copy'
+  dropzone.classList.add('is-dragging')
+})
+dropzone.addEventListener('dragleave', (event) => {
+  if (!dropzone.contains(event.relatedTarget)) dropzone.classList.remove('is-dragging')
+})
+dropzone.addEventListener('drop', (event) => {
+  dropzone.classList.remove('is-dragging')
+  if (!isFileDrag(event)) return
+  event.preventDefault()
+  queueUpload([...event.dataTransfer.files])
+})
+for (const type of ['dragover', 'drop']) document.addEventListener(type, (event) => {
+  if (state.view === 'documents' && isFileDrag(event) && !event.target.closest?.('input[type=file]')) {
+    event.preventDefault()
+  }
+})
+
+async function restoreChat() {
+  let previous
+  try { previous = sessionStorage.getItem(sessionKey) } catch { /* Storage is optional. */ }
+  if (!previous) return
+  state.busy = true
+  renderChat()
+  try {
+    await openSession(previous)
+    state.tickets = await api('/tickets')
+  } catch (error) {
+    if (error.status !== 404) showError(error)
+    else selectSession('')
+  } finally {
+    state.busy = false
+    renderChat(true)
+    renderSessions()
+  }
 }
 
 if (widget) {
@@ -334,13 +465,20 @@ get('#composer').addEventListener('submit', (event) => {
   event.preventDefault()
   send(get('#question').value).catch(showError)
 })
-get('#new-question').addEventListener('click', () => send(get('#question').value, true).catch(showError))
-enableForm('#upload', '/documents/upload', '#upload-status', () => 'Документ поставлен в очередь индексации.')
+enableForm('#manual-upload', '/documents/upload', '#manual-upload-status', () => 'Документ принят.',
+  (data, form) => {
+    const file = data.get('file')
+    const destination = form.querySelector('select').selectedOptions[0]
+    const name = file.name.replace(/\.[^.]+$/, '').trim() || file.name
+    data.set('title', data.get('title').trim() || (destination?.value ? destination.textContent : name))
+    if (!data.get('document_id')) data.delete('document_id')
+    data.set('modified', modifiedDate(file))
+  })
 enableForm('#archive', '/corpus/archive', '#archive-status', (result) =>
   'В очереди: ' + result.queued + '. Уже есть в базе: ' + result.skipped + '.' +
   (result.conflicts ? ' Отличающиеся редакции: ' + result.conflicts + '.' : ''))
 renderChat()
-refreshSessions().catch(showError)
+restoreChat().then(refreshSessions).catch(showError)
 window.setInterval(async () => {
   try {
     if (state.view === 'documents') await refreshDocuments()

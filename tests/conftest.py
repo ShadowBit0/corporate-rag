@@ -48,13 +48,15 @@ class FixtureLlama:
 
     def __init__(self):
         self.calls = []
+        self.histories = []
         self.override = None
 
     async def ready(self):
         return True
 
-    async def decide(self, question, context, sources, remaining, *, verify=False):
+    async def decide(self, question, context, sources, remaining, *, verify=False, history=None):
         self.calls.append((question, context.copy(), remaining, verify))
+        self.histories.append(history or [])
         decision = Decision(action=Action.PARTIAL, evidence=[], field=None, material_gap=False)
         if self.override is not None:
             decision = self.override

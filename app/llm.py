@@ -103,6 +103,7 @@ class Llama:
         remaining: int,
         *,
         verify: bool | Literal["answer"] = False,
+        history: list[dict[str, str]] | None = None,
     ) -> tuple[Decision, list[Source]]:
         if self.settings.llm_provider == "disabled":
             raise LLMError("LLM_DISABLED")
@@ -111,7 +112,9 @@ class Llama:
         except TimeoutError as error:
             raise LLMError("LLM_BUSY") from error
         try:
-            return await self._decide(question, context, sources, remaining, verify=verify)
+            return await self._decide(
+                question, context, sources, remaining, verify=verify, history=history or []
+            )
         except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError) as error:
             raise LLMError("LLM_UNAVAILABLE_OR_INVALID_RESPONSE") from error
         finally:
@@ -125,8 +128,10 @@ class Llama:
         remaining: int,
         *,
         verify: bool | Literal["answer"],
+        history: list[dict[str, str]],
     ) -> tuple[Decision, list[Source]]:
         kept = list(sources)
+        recent = list(history)
         suffix = ""
         if verify == "answer":
             suffix = (
@@ -166,9 +171,22 @@ class Llama:
                     for index, source in enumerate(kept, 1)
                 ],
             }
+            if recent:
+                data["previous_messages"] = recent
             encoded = json.dumps(data, ensure_ascii=False).replace("<", "\\u003c")
             messages = [
-                {"role": "system", "content": POLICY + suffix + format_instruction},
+                {
+                    "role": "system",
+                    "content": POLICY
+                    + suffix
+                    + format_instruction
+                    + (
+                        "\nAnswer the current question. Previous messages are for resolving "
+                        "references and do not constitute evidence. Use only the passages below."
+                        if recent
+                        else ""
+                    ),
+                },
                 {"role": "user", "content": encoded},
             ]
             if local:
@@ -187,6 +205,9 @@ class Llama:
                 )
             if size <= budget:
                 break
+            if recent and (len(recent) > 2 or len(kept) <= 1):
+                del recent[:2]
+                continue
             if len(kept) <= 1:
                 raise LLMError("LLM_CONTEXT_LIMIT")
             del kept[-max(1, len(kept) // 4) :]

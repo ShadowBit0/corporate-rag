@@ -1,8 +1,10 @@
+import csv
 import os
 import re
 from base64 import b64decode
 from binascii import Error as Base64Error
 from dataclasses import dataclass, replace
+from datetime import date
 from io import BytesIO
 from pathlib import Path
 from zipfile import ZipFile
@@ -16,15 +18,48 @@ from markdown_it import MarkdownIt
 from PIL import Image
 
 from app.config import Settings
+from app.office_formats import (
+    NS,
+    PACKAGE_PARTS,
+    odf_paragraphs,
+    package_xml,
+    slides,
+    spreadsheets,
+    validate_package,
+)
+from app.office_formats import ParseError as ParseError
 
-FORMATS = {".txt", ".md", ".html", ".htm", ".pdf", ".docx", ".png", ".jpg", ".jpeg"}
+TEXT_FORMATS = {
+    ".txt",
+    ".md",
+    ".markdown",
+    ".html",
+    ".htm",
+    ".csv",
+    ".tsv",
+    ".json",
+    ".xml",
+    ".rst",
+}
+IMAGE_FORMATS = {
+    ".png": "PNG",
+    ".jpg": "JPEG",
+    ".jpeg": "JPEG",
+    ".bmp": "BMP",
+    ".gif": "GIF",
+    ".tif": "TIFF",
+    ".tiff": "TIFF",
+    ".webp": "WEBP",
+}
+FORMATS = TEXT_FORMATS | IMAGE_FORMATS.keys() | PACKAGE_PARTS.keys() | {".pdf"}
 CLAUSE = re.compile(r"^\s*(\d+(?:\.\d+)*)(?:[.)]|\s)\s*\D")
 NUMBERED_SECTION = re.compile(r"^\s*\d+\.\s+\D")
 MARKDOWN = MarkdownIt().enable("table")
-
-
-class ParseError(ValueError):
-    pass
+VERSION = re.compile(
+    r"^\s*(?:[#*]+\s*)?(?:(?:версия|version|редакция|revision)(?:\s+документа)?)"
+    r"\s*(?:[:№=]|от\s+)?\s*[vV]?([0-9][0-9A-Za-z.+-]{0,39})\s*$",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -43,26 +78,80 @@ def validate_file(filename: str, data: bytes) -> None:
         raise ParseError("UNSUPPORTED_FILE")
     if extension == ".pdf" and not data.startswith(b"%PDF-"):
         raise ParseError("INVALID_PDF")
-    if extension == ".docx":
-        with ZipFile(BytesIO(data)) as archive:
-            parts = archive.infolist()
-            if (
-                len(parts) > 2000
-                or sum(part.file_size for part in parts) > 100 * 1024 * 1024
-                or "word/document.xml" not in archive.namelist()
-                or any("vbaproject" in part.filename.lower() for part in parts)
-            ):
-                raise ParseError("INVALID_DOCX")
-    if extension in {".png", ".jpg", ".jpeg"}:
-        with Image.open(BytesIO(data), formats=["PNG", "JPEG"]) as image:
+    if extension in PACKAGE_PARTS:
+        validate_package(extension, data)
+    if extension in IMAGE_FORMATS:
+        with Image.open(BytesIO(data), formats=list(set(IMAGE_FORMATS.values()))) as image:
             if image.width * image.height > 25_000_000:
                 raise ParseError("IMAGE_TOO_LARGE")
-            if image.format != ("PNG" if extension == ".png" else "JPEG"):
+            if image.format != IMAGE_FORMATS[extension]:
                 raise ParseError("IMAGE_FORMAT_MISMATCH")
             image.verify()
-    if extension in {".txt", ".md", ".html", ".htm"}:
+    if extension in TEXT_FORMATS:
         if "\x00" in data.decode("utf-8-sig"):
             raise ParseError("INVALID_TEXT")
+
+
+def iso_date(value: str) -> str:
+    match = re.match(r"^(\d{4})[-:]?(\d{2})[-:]?(\d{2})(?:$|[T \d])", value.strip())
+    if match:
+        try:
+            return date(*(int(part) for part in match.groups())).isoformat()
+        except ValueError:
+            pass
+    return ""
+
+
+def detect_version(filename: str, data: bytes, *, created: str = "", modified: str = "") -> str:
+    extension = Path(filename).suffix.lower()
+    lines = []
+    document_date = ""
+    if extension in TEXT_FORMATS:
+        text = data[:16384].decode("utf-8-sig", errors="ignore")
+        lines = (
+            [block.text for block in html_blocks(text)]
+            if extension in {".html", ".htm"}
+            else text.splitlines()
+        )
+    elif extension in PACKAGE_PARTS:
+        with ZipFile(BytesIO(data)) as archive:
+            paths = archive.namelist()
+            try:
+                if "docProps/core.xml" in paths:
+                    document_date = package_xml(archive, "docProps/core.xml", 65536).findtext(
+                        "dc:created", "", NS
+                    )
+                elif "meta.xml" in paths:
+                    document_date = package_xml(archive, "meta.xml", 65536).findtext(
+                        ".//meta:creation-date", "", NS
+                    )
+                path = PACKAGE_PARTS[extension]
+                if archive.getinfo(path).file_size <= 2 * 1024 * 1024:
+                    if extension == ".docx":
+                        doc = package_xml(archive, path)
+                        lines = [
+                            "".join(node.text or "" for node in paragraph.findall(".//w:t", NS))
+                            for paragraph in doc.findall(".//w:p", NS)[:30]
+                        ]
+                    elif extension == ".odt":
+                        lines = odf_paragraphs(package_xml(archive, path))
+            except ParseError:
+                pass  # Optional metadata must not block uploading a document.
+    elif extension == ".pdf":
+        edges = data[:65536] + data[-65536:]
+        if match := re.search(rb"/CreationDate\s*\(\s*D:(\d{8})", edges):
+            document_date = match[1].decode("ascii")
+    elif extension in IMAGE_FORMATS:
+        try:
+            with Image.open(BytesIO(data)) as image:
+                exif = image.getexif()
+                document_date = str(exif.get_ifd(34665).get(36867) or exif.get(306) or "")
+        except (OSError, SyntaxError, ValueError):
+            pass
+    for line in lines[:30]:
+        if match := VERSION.fullmatch(line):
+            return iso_date(match[1]) or match[1]
+    return iso_date(created) or iso_date(document_date) or iso_date(modified)
 
 
 def section_blocks(entries: list[tuple[str, str]]) -> list[Block]:
@@ -225,13 +314,77 @@ class Parser:
         return output
 
     def image(self, data: bytes) -> list[Block]:
-        with Image.open(BytesIO(data)) as image, BytesIO() as pdf:
-            if image.width * image.height > 25_000_000:
-                raise ParseError("IMAGE_TOO_LARGE")
-            image.convert("RGB").save(pdf, format="PDF", resolution=150)
-            with self._lite(ocr=True) as parser:
-                pages = parser.parse(pdf.getvalue()).pages
-        return [block for page in pages for block in self.page_blocks(page, ocr=True)]
+        blocks = []
+        with Image.open(BytesIO(data)) as image, self._lite(ocr=True) as parser:
+            frames = getattr(image, "n_frames", 1) if image.format == "TIFF" else 1
+            if frames > self.settings.max_pages:
+                raise ParseError("TOO_MANY_PAGES")
+            for index in range(frames):
+                image.seek(index)
+                if image.width * image.height > 25_000_000:
+                    raise ParseError("IMAGE_TOO_LARGE")
+                with BytesIO() as pdf:
+                    image.convert("RGB").save(pdf, format="PDF", resolution=150)
+                    for page in parser.parse(pdf.getvalue()).pages:
+                        blocks.extend(
+                            replace(block, page=index + 1)
+                            for block in self.page_blocks(page, ocr=True)
+                        )
+        return blocks
+
+    def office(self, extension: str, data: bytes) -> list[Block]:
+        with ZipFile(BytesIO(data)) as archive:
+            if extension == ".xlsx":
+                blocks = []
+                for name, rows in spreadsheets(archive):
+                    if not rows:
+                        continue
+                    headers = rows[0]
+                    blocks.append(Block(" | ".join(headers.values()), section=name))
+                    for row in rows[1:]:
+                        values = " | ".join(
+                            f"{headers.get(column, column)}: {value}"
+                            for column, value in row.items()
+                        )
+                        blocks.append(Block(values, section=name))
+                return blocks
+            if extension == ".pptx":
+                output = []
+                for index, paragraphs in slides(archive):
+                    if index > self.settings.max_pages:
+                        raise ParseError("TOO_MANY_PAGES")
+                    output.extend(
+                        Block(text.strip(), section=f"Слайд {index}", page=index)
+                        for text in paragraphs
+                        if text.strip()
+                    )
+                return output
+            content = package_xml(archive, "content.xml")
+        if extension == ".odt":
+            return section_blocks([("text", text) for text in odf_paragraphs(content)])
+        if extension == ".odp":
+            output = []
+            for index, page in enumerate(content.findall(".//d:page", NS), 1):
+                if index > self.settings.max_pages:
+                    raise ParseError("TOO_MANY_PAGES")
+                output.extend(
+                    Block(text, section=f"Слайд {index}", page=index)
+                    for text in odf_paragraphs(page)
+                    if text.strip()
+                )
+            return output
+        blocks = []
+        for table in content.findall(".//o:spreadsheet/table:table", NS):
+            name = table.get(f"{{{NS['table']}}}name", "Лист")
+            rows = []
+            for row in table.findall(".//table:table-row", NS):
+                cells = [
+                    " ".join(odf_paragraphs(cell)) for cell in row.findall("table:table-cell", NS)
+                ]
+                if any(cells):
+                    rows.append(cells)
+            blocks.extend(Block(text, section=name) for _, text in table_entries(rows))
+        return blocks
 
     def docx(self, data: bytes) -> list[Block]:
         document = Document(BytesIO(data))
@@ -278,11 +431,27 @@ class Parser:
             return self.pdf(data)
         if extension == ".docx":
             return self.docx(data)
-        if extension in {".png", ".jpg", ".jpeg"}:
+        if extension in IMAGE_FORMATS:
             return self.image(data)
+        if extension in PACKAGE_PARTS:
+            return self.office(extension, data)
         text = data.decode("utf-8-sig")
-        if extension in {".md", ".html", ".htm"}:
-            markup = MARKDOWN.render(text) if extension == ".md" else text
+        if extension in {".csv", ".tsv"}:
+            if extension == ".tsv":
+                delimiter = "\t"
+            else:
+                try:
+                    delimiter = csv.Sniffer().sniff(text[:8192], delimiters=",;\t").delimiter
+                except csv.Error:
+                    delimiter = ","
+            rows = [
+                row
+                for row in csv.reader(text.splitlines(keepends=True), delimiter=delimiter)
+                if any(row)
+            ]
+            return section_blocks(table_entries(rows))
+        if extension in {".md", ".markdown", ".html", ".htm"}:
+            markup = MARKDOWN.render(text) if extension in {".md", ".markdown"} else text
             blocks = html_blocks(markup)
             seen = set()
             for tag in BeautifulSoup(markup, "html.parser").find_all("img"):

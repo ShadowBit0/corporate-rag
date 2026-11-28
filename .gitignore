@@ -14,6 +14,9 @@ __pycache__/
 /incoming/
 /docs/*.docx
 /docs/BUSINESS_REQUIREMENTS.md
+/IMPLEMENTATION_SPEC.md
+/PROPOSED_SOLUTION.md
+/outputs/corporate-rag-economics-2026-11-28/
 /tests/regulation_cases.json
 node_modules/
 *.db

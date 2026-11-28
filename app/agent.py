@@ -102,7 +102,7 @@ NOTES = {
 class MessageInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
-    mode: Literal["question", "clarification", "followup"] = "question"
+    mode: Literal["auto", "question", "clarification", "followup"] = "question"
     departments: list[
         Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
     ] = Field(default_factory=list, max_length=8)
@@ -255,7 +255,7 @@ class Agent:
     async def respond(self, session_id: str, user: dict, request: MessageInput) -> dict:
         def load_session():
             with self.engine.connect() as connection:
-                return (
+                session = (
                     connection.execute(
                         select(sessions).where(
                             sessions.c.id == session_id,
@@ -265,31 +265,66 @@ class Agent:
                     .mappings()
                     .one_or_none()
                 )
+                history = []
+                if session and request.mode != "question" and session.state:
+                    rows = connection.execute(
+                        select(messages.c.role, messages.c.content)
+                        .where(messages.c.session_id == session_id)
+                        .order_by(messages.c.id.desc())
+                        .limit(8)
+                    ).all()
+                    for row in reversed(rows):
+                        if row.content.get("action") == "TECHNICAL_ERROR":
+                            continue
+                        clarification_data = row.content.get("clarification") or {}
+                        text = clarification_data.get("question") or row.content["text"]
+                        citations = [
+                            source.get("text", "")[:180]
+                            for source in row.content.get("sources", [])[:2]
+                        ]
+                        history.append(
+                            {"role": row.role, "text": "\n".join([text[:450], *citations]).strip()}
+                        )
+                return session, history
 
-        session = await to_thread(load_session)
+        session, history = await to_thread(load_session)
         if session is None:
             raise LookupError("SESSION_NOT_FOUND")
         previous = session.state
+        mode = request.mode
+        if mode == "auto":
+            mode = (
+                "clarification"
+                if previous.get("pending")
+                else "followup"
+                if previous
+                else "question"
+            )
         situation = Situation(request.text)
-        if request.mode != "question":
-            if not previous or (request.mode == "clarification" and not previous.get("pending")):
+        if mode != "question":
+            if not previous or (mode == "clarification" and not previous.get("pending")):
                 raise ValueError("NO_PENDING_QUESTION")
             situation = Situation(**previous)
-            if request.mode == "followup":
+            if mode == "followup":
                 if situation.pending:
                     raise ValueError("CLARIFICATION_PENDING")
-                situation = Situation(
-                    f"{situation.question[:1500]}\n\n{request.text}",
-                    context=situation.context,
-                )
+                situation = Situation(request.text, context=situation.context)
+        query = situation.question
+        if history:
+            earlier_questions = [
+                item["text"][:220]
+                for item in history
+                if item["role"] == "user" and item["text"] != query
+            ][-3:]
+            query = "\n".join([query, *reversed(earlier_questions)])
         language = english(situation.question)
         result = None
         action, sources, should_escalate = Action.TECHNICAL_ERROR, [], False
         extra: dict = {}
         try:
-            if request.mode == "clarification" or request.departments:
+            if mode == "clarification" or request.departments:
                 initial = await to_thread(self.retriever.search, situation.question, {})
-                if request.mode == "clarification" and not accept_clarification(
+                if mode == "clarification" and not accept_clarification(
                     situation,
                     request.text,
                     initial.departments,
@@ -300,13 +335,17 @@ class Agent:
                     if len(confirmed) != len(request.departments):
                         raise ValueError("UNKNOWN_DEPARTMENT")
                     situation.context["departments"] = confirmed
-            result = await to_thread(self.retriever.search, situation.question, situation.context)
+            result = await to_thread(self.retriever.search, query, situation.context)
             if result.regulations < 1:
                 extra["error"] = "CORPUS_UNAVAILABLE"
             else:
                 remaining = MAX_CLARIFICATIONS - situation.clarification_count
                 decision, supplied = await self.llama.decide(
-                    situation.question, situation.context, result.sources, remaining
+                    situation.question,
+                    situation.context,
+                    result.sources,
+                    remaining,
+                    history=history,
                 )
                 action, sources, should_escalate = validate(decision, supplied, situation, result)
                 if (
@@ -322,6 +361,7 @@ class Agent:
                             result.sources,
                             remaining,
                             verify="answer",
+                            history=history,
                         )
                     except LLMError as error:
                         extra["verification_error"] = error.args[0]
@@ -343,6 +383,7 @@ class Agent:
                         result.sources,
                         remaining,
                         verify=True,
+                        history=history,
                     )
                     check_action, check_sources, approved = validate(
                         checked, supplied, situation, result

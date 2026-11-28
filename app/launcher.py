@@ -177,13 +177,9 @@ def startup_log(args: list[str], env: dict, path: Path):
         reader.join(timeout=5)
 
 
-def run_local(
-    settings: Settings, executable: Path, cuda: bool, *, open_browser: bool, mtp: bool = False
-) -> bool:
-    env = os.environ.copy()
-    key = settings.llm_api_key.get_secret_value() or token_urlsafe(32)
-    llm_url = "http://127.0.0.1:8081"
-    env.update(LLAMA_API_KEY=key, RAG_LLM_API_KEY=key, RAG_LLM_URL=llm_url)
+def local_server_command(
+    settings: Settings, executable: Path, port: int, *, cuda: bool, mtp: bool
+) -> list[str]:
     args = [
         str(executable.resolve()),
         "--model",
@@ -193,7 +189,7 @@ def run_local(
         "--host",
         "127.0.0.1",
         "--port",
-        "8081",
+        str(port),
         "--ctx-size",
         str(settings.llm_context),
         "--threads",
@@ -210,7 +206,7 @@ def run_local(
         "--no-agent",
         "--no-ui-mcp-proxy",
         "--cors-origins",
-        llm_url,
+        f"http://127.0.0.1:{port}",
         "--log-verbosity",
         "4" if cuda else "3",
     ]
@@ -225,6 +221,17 @@ def run_local(
                 "all",
             ]
         )
+    return args
+
+
+def run_local(
+    settings: Settings, executable: Path, cuda: bool, *, open_browser: bool, mtp: bool = False
+) -> bool:
+    env = os.environ.copy()
+    key = settings.llm_api_key.get_secret_value() or token_urlsafe(32)
+    llm_url = "http://127.0.0.1:8081"
+    env.update(LLAMA_API_KEY=key, RAG_LLM_API_KEY=key, RAG_LLM_URL=llm_url)
+    args = local_server_command(settings, executable, 8081, cuda=cuda, mtp=mtp)
     log_path = settings.data_dir / "launcher-llm.log"
     with startup_log(args, env, log_path) as (llm, startup_finished, offloaded):
         if not wait_health(llm_url, llm):

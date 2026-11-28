@@ -33,6 +33,7 @@ class Settings(BaseSettings):
     parse_timeout: int = Field(240, ge=10, le=900)
     max_pages: int = Field(300, ge=1, le=1000)
     upload_limit: int = Field(25 * 1024 * 1024, ge=1024, le=100 * 1024 * 1024)
+    batch_upload_limit: int = Field(100 * 1024 * 1024, ge=1024, le=500 * 1024 * 1024)
     archive_limit: int = Field(256 * 1024 * 1024, ge=1024 * 1024, le=1024 * 1024 * 1024)
     widget_origins: list[str] = Field(default_factory=list, max_length=20)
     port: int = Field(8000, ge=1024, le=65535)

@@ -24,7 +24,7 @@ from app.db import (
     write,
 )
 from app.embedding import E5
-from app.parsing import Block, ParseError, Parser, validate_file
+from app.parsing import Block, ParseError, Parser, detect_version, validate_file
 
 TOKEN = re.compile(r"[^\W_]+(?:[.-][^\W_]+)*", re.UNICODE)
 RUSSIAN = re.compile(r"[а-яё]{3,}", re.I)
@@ -250,8 +250,13 @@ class Indexer:
         label: str,
         origin_url: str,
         document_id: str | None,
+        *,
+        created: str = "",
+        modified: str = "",
+        deduplicate: bool = False,
     ) -> tuple[str, str]:
         validate_file(filename, data)
+        label = label or detect_version(filename, data, created=created, modified=modified)
         digest = sha256(data).hexdigest()
         blob = save_original(self.settings, filename, data, digest)
         with write(self.engine) as connection:
@@ -293,6 +298,29 @@ class Indexer:
                     == (digest, title, department, label, origin_url)
                 ):
                     return document_id, latest.job_id
+            elif deduplicate:
+                matching = connection.execute(
+                    select(documents.c.id, jobs.c.id)
+                    .join(versions, versions.c.document_id == documents.c.id)
+                    .join(jobs, jobs.c.version_id == versions.c.id)
+                    .where(
+                        ~documents.c.deleted,
+                        documents.c.kind == "regulation",
+                        versions.c.filename == filename,
+                        versions.c.checksum == digest,
+                        versions.c.title == title,
+                        versions.c.department == department,
+                        versions.c.label == label,
+                        versions.c.origin_url == origin_url,
+                        or_(
+                            documents.c.active_version_id == versions.c.id,
+                            jobs.c.status.in_(["queued", "running"]),
+                        ),
+                    )
+                    .limit(1)
+                ).first()
+                if matching:
+                    return matching[0], matching[1]
             return queue_version(
                 connection,
                 filename=filename,
@@ -348,6 +376,16 @@ class Indexer:
                 raise LookupError("DOCUMENT_NOT_FOUND")
             connection.execute(
                 documents.update().where(documents.c.id == row.id).values(deleted=True)
+            )
+            connection.execute(
+                jobs.update()
+                .where(
+                    jobs.c.version_id.in_(
+                        select(versions.c.id).where(versions.c.document_id == row.id)
+                    ),
+                    jobs.c.status.in_(["queued", "running"]),
+                )
+                .values(status="superseded", lease_token=None, lease_until=None)
             )
             if row.active_version_id:
                 deactivate_versions(connection, [row.active_version_id])
