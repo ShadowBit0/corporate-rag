@@ -1,0 +1,16 @@
+services:
+  llm:
+    image: ghcr.io/ggml-org/llama.cpp:server-cuda12-b12808@sha256:c94503b4e7839fcacebc7fd04b7cef66376dc15a38e50e221e73871241a12982
+    entrypoint: ["/bin/sh", "/rag/start-cuda.sh"]
+    volumes:
+      - ./scripts/start-cuda.sh:/rag/start-cuda.sh:ro
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    environment:
+      LLAMA_ARG_N_GPU_LAYERS: auto
+      RAG_LLM_MTP: "${RAG_LLM_MTP:-true}"

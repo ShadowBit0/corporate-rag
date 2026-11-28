@@ -1,0 +1,40 @@
+:host {
+  position: fixed;
+  inset: auto 20px 20px auto;
+  z-index: 2147483000;
+  font: 14px/1.4 system-ui, sans-serif;
+}
+:host([hidden]), [hidden] { display: none !important; }
+button {
+  font: inherit;
+  color: white;
+  background: #174735;
+  border: 0;
+  cursor: pointer;
+  padding: 11px 15px;
+}
+button:focus-visible { outline: 3px solid #90bf9c; outline-offset: 2px; }
+.launch { border-radius: 999px; box-shadow: 0 8px 28px #17241f35; }
+section {
+  width: min(430px, calc(100vw - 40px));
+  height: min(680px, calc(100vh - 40px));
+  height: min(680px, calc(100dvh - 40px));
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: #f7f7f1;
+  border: 1px solid #b8c7bc;
+  border-radius: 15px;
+  box-shadow: 0 18px 56px #17241f50;
+}
+.close { text-align: right; }
+iframe { width: 100%; flex: 1; min-height: 0; border: 0; }
+@media (max-width: 540px) {
+  :host { inset: auto 10px 10px auto; }
+  section {
+    width: calc(100vw - 20px);
+    height: calc(100vh - 20px);
+    height: calc(100dvh - 20px);
+    border-radius: 10px;
+  }
+}

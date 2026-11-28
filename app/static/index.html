@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#f3f3ed">
+    <title>Корпоративные регламенты</title>
+    <link rel="stylesheet" href="/styles.css">
+    <script src="/main.js" type="module"></script>
+  </head>
+  <body>
+    <div class="workspace">
+      <aside class="sidebar">
+        <div class="brand"><span class="brand-mark" aria-hidden="true">▤</span>Корпоративные регламенты</div>
+        <nav aria-label="Разделы">
+          <button data-view="chat" aria-current="page">Диалоги</button>
+          <button data-view="documents">Документы</button>
+          <button data-view="tickets">Обращения</button>
+          <button data-view="faq">Разъяснения</button>
+        </nav>
+        <button class="primary new-chat" id="new-chat">＋ Новый диалог</button>
+        <div class="session-list" id="sessions"></div>
+      </aside>
+      <main class="main chat-view">
+        <header class="top">
+          <h1>Поиск по регламентам</h1>
+          <div class="widget-actions" hidden><button id="widget-new">Новый диалог</button></div>
+        </header>
+        <p class="error" role="alert" id="error" hidden></p>
+        <div class="transcript" id="transcript" aria-live="polite"></div>
+        <form class="composer" id="composer">
+          <label for="question">Ваш вопрос</label>
+          <div class="input-row">
+            <textarea id="question" rows="2" maxlength="2000" placeholder="Напишите вопрос…" required></textarea>
+            <button type="submit" class="primary">Отправить</button>
+          </div>
+          <button type="button" class="text-button" id="new-question" hidden>Отправить как новый вопрос</button>
+          <label class="followup" hidden><input type="checkbox" id="followup">Продолжить с прежним контекстом</label>
+        </form>
+        <div class="list" id="documents" hidden>
+          <form class="archive" id="archive">
+            <h2>Перенос базы регламентов</h2>
+            <p>Архив SQLite включает действующие регламенты и их оригиналы.</p>
+            <label>Архив SQLite<input name="file" type="file" accept=".sqlite,.sqlite3,.db" required></label>
+            <div class="actions">
+              <button class="primary">Импортировать</button>
+              <a href="/api/corpus/archive" download>Экспортировать SQLite</a>
+            </div>
+            <span id="archive-status" role="status"></span>
+          </form>
+          <form class="upload" id="upload">
+            <h2>Загрузить документ</h2>
+            <label>Файл<input name="file" type="file" accept=".pdf,.docx,.html,.htm,.txt,.md,.png,.jpg,.jpeg" required></label>
+            <label>Название<input name="title" maxlength="250" required></label>
+            <label>Дирекция<input name="department" maxlength="120" placeholder="Пусто для общего документа"></label>
+            <label>Версия в оригинале<input name="version" maxlength="100"></label>
+            <label>Ссылка на оригинал<input name="origin_url" type="url" maxlength="1500"></label>
+            <label>В какую запись загрузить<select name="document_id"></select></label>
+            <button class="primary">Добавить в очередь</button>
+            <span id="upload-status" role="status"></span>
+          </form>
+          <div class="document-list" id="document-list"></div>
+        </div>
+        <div class="list" id="tickets" hidden></div>
+        <div class="list" id="faq" hidden></div>
+      </main>
+    </div>
+    <dialog id="details"><div class="dialog-body">
+      <div class="row"><h2></h2><button type="button">Закрыть</button></div>
+      <p class="muted"></p><blockquote></blockquote><div class="actions"></div>
+    </div></dialog>
+    <template id="empty-chat"><div class="empty">
+      <h2>Что нужно уточнить по регламентам?</h2>
+      <p>Задайте вопрос о процедуре, сроке или применимости правила. Для конкретного проекта укажите дирекцию и известные условия.</p>
+    </div></template>
+  </body>
+</html>

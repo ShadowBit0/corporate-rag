@@ -1,0 +1,90 @@
+name: corporate-rag
+
+x-python: &python
+  build: .
+  image: corporate-rag:local
+  env_file:
+    - path: .env
+      required: false
+  environment:
+    RAG_DATA_DIR: /data
+    RAG_MODEL_DIR: /models
+    RAG_LLM_URL: "${RAG_LLM_URL:-http://llm:8080}"
+    RAG_LLM_PROVIDER: "${RAG_LLM_PROVIDER:-disabled}"
+    LITEPARSE_MODEL_DIR: /models/liteparse-linux
+    OMP_NUM_THREADS: "2"
+  volumes:
+    - rag-data:/data
+    - ./models:/models:ro
+  restart: unless-stopped
+
+services:
+  app:
+    <<: *python
+    networks:
+      - default
+      - inference
+    command:
+      - sh
+      - -ec
+      - alembic upgrade head && exec uvicorn app.main:create_app --factory --host 0.0.0.0 --port 8000 --no-access-log --limit-concurrency 32
+    ports:
+      - "${RAG_BIND_HOST:-127.0.0.1}:${RAG_PORT:-8000}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=3)"]
+      interval: 5s
+      timeout: 4s
+      retries: 12
+
+  llm:
+    profiles: ["local-llm"]
+    image: ghcr.io/ggml-org/llama.cpp:server-v1.1.0@sha256:ce3817b50dae557848c3a5b7df6264f25b08792c9fc39d35b4e67e1d19b15b20
+    environment:
+      LLAMA_API_KEY: "${RAG_LLM_API_KEY:-}"
+      LLAMA_ARG_N_GPU_LAYERS: "0"
+    command:
+      - --model
+      - /models/Qwen3.5-4B-Q4_K_M.gguf
+      - --alias
+      - "${RAG_LLM_MODEL:-qwen3.5-4b}"
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+      - --ctx-size
+      - "${RAG_LLM_CONTEXT:-8192}"
+      - --threads
+      - "${RAG_LLM_THREADS:-4}"
+      - --threads-batch
+      - "${RAG_LLM_THREADS:-4}"
+      - --parallel
+      - "1"
+      - --jinja
+      - --reasoning
+      - "off"
+      - --no-agent
+      - --no-ui-mcp-proxy
+      - --cors-origins
+      - http://llm:8080
+      - --log-verbosity
+      - "2"
+    volumes:
+      - ./models:/models:ro
+    networks:
+      - inference
+    restart: unless-stopped
+
+  worker:
+    <<: *python
+    command: ["python", "-m", "app.worker"]
+    depends_on:
+      app:
+        condition: service_healthy
+
+networks:
+  default: {}
+  inference:
+    internal: true
+
+volumes:
+  rag-data:
